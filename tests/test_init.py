@@ -239,6 +239,73 @@ async def test_play_media_streams_audio(
     )
 
 
+JPEG = b"\xff\xd8\xff\xe0" + b"\x00" * 16
+
+
+async def _play_with_extra(hass: HomeAssistant, extra: dict) -> None:
+    await hass.services.async_call(
+        "media_player",
+        "play_media",
+        {
+            "entity_id": ENTITY_ID,
+            "media_content_id": "http://example.invalid/chime.mp3",
+            "media_content_type": "music",
+            "extra": extra,
+        },
+        blocking=True,
+    )
+
+
+async def test_play_media_audio_metadata_and_artwork(
+    hass: HomeAssistant, mock_scan, mock_atv, aioclient_mock
+) -> None:
+    """Title, artist and a JPEG thumb from extra go out with the stream."""
+    mock_atv.power.power_state = PowerState.On
+    mock_atv.stream.stream_file = AsyncMock()
+    aioclient_mock.get("http://example.invalid/bell.jpg", content=JPEG)
+    await _setup(hass)
+    extra = {
+        "title": "Front door",
+        "artist": "Home Assistant",
+        "thumb": "http://example.invalid/bell.jpg",
+    }
+    await _play_with_extra(hass, extra)
+    args, kwargs = mock_atv.stream.stream_file.await_args
+    assert args == ("http://example.invalid/chime.mp3",)
+    assert "override_missing_metadata" not in kwargs
+    metadata = kwargs["metadata"]
+    assert metadata.title == "Front door"
+    assert metadata.artist == "Home Assistant"
+    assert metadata.album is None
+    assert metadata.artwork == JPEG
+
+    # The same picture again is served from the cache, not downloaded twice.
+    await _play_with_extra(hass, extra)
+    assert aioclient_mock.call_count == 1
+    assert mock_atv.stream.stream_file.await_args.kwargs["metadata"].artwork == JPEG
+
+
+async def test_play_media_artwork_not_jpeg(
+    hass: HomeAssistant, mock_scan, mock_atv, aioclient_mock
+) -> None:
+    """A picture AirPlay cannot carry is dropped; the audio still plays."""
+    mock_atv.power.power_state = PowerState.On
+    mock_atv.stream.stream_file = AsyncMock()
+    aioclient_mock.get("http://example.invalid/bell.png", content=b"\x89PNG\r\n")
+    aioclient_mock.get("http://example.invalid/gone.jpg", status=404)
+    await _setup(hass)
+    await _play_with_extra(
+        hass, {"title": "Front door", "thumb": "http://example.invalid/bell.png"}
+    )
+    metadata = mock_atv.stream.stream_file.await_args.kwargs["metadata"]
+    assert metadata.title == "Front door"
+    assert metadata.artwork is None
+
+    # A thumb that fails to download and no text: plain stream, no metadata.
+    await _play_with_extra(hass, {"thumb": "http://example.invalid/gone.jpg"})
+    mock_atv.stream.stream_file.assert_awaited_with("http://example.invalid/chime.mp3")
+
+
 async def test_play_media_video(hass: HomeAssistant, mock_scan, mock_atv) -> None:
     """Video URLs go to the HomeView's AirPlay video player."""
     mock_atv.power.power_state = PowerState.On

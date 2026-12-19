@@ -9,6 +9,7 @@ from functools import wraps
 import logging
 from typing import Any, Concatenate
 
+import aiohttp
 from pyatv import exceptions
 from pyatv.const import (
     DeviceState,
@@ -23,6 +24,7 @@ from pyatv.helpers import is_streamable
 from pyatv.interface import (
     AppleTV as AppleTVInterface,
     AudioListener,
+    MediaMetadata,
     OutputDevice,
     Playing,
     PowerListener,
@@ -45,6 +47,7 @@ from homeassistant.components.media_player import (
 from homeassistant.const import CONF_ADDRESS
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.util import dt as dt_util
 
@@ -60,6 +63,11 @@ PARALLEL_UPDATES = 0
 
 # How long play_media waits for a stream to fail before returning to the caller.
 STREAM_START_GRACE = 3.0
+
+# Artwork sent with an audio stream: AirPlay audio carries it as JPEG only.
+ARTWORK_MAX_BYTES = 1_000_000
+ARTWORK_FETCH_TIMEOUT = 5.0
+JPEG_MAGIC = b"\xff\xd8\xff"
 
 SUPPORT_BASE = MediaPlayerEntityFeature.TURN_ON | MediaPlayerEntityFeature.TURN_OFF
 
@@ -155,6 +163,9 @@ class HomeViewMediaPlayer(
         self._playing: Playing | None = None
         self._playing_updated: datetime | None = None
         self._stream_task: asyncio.Task[None] | None = None
+        # Last artwork fetched for an audio stream, so a repeated
+        # announcement does not download the same picture every time.
+        self._artwork_cache: tuple[str, bytes] | None = None
         # AirPlay video playback (see video.py)
         self._video: HomeViewVideoSession | None = None
         self._video_poll: asyncio.Task[None] | None = None
@@ -793,9 +804,14 @@ class HomeViewMediaPlayer(
         Video (and anything the HomeView should fetch itself, such as HLS)
         is handed to the HomeView's AirPlay video player, which shows it on
         screen. Plain audio, including TTS, is streamed over AirPlay audio.
+
+        For audio, ``extra`` may carry ``title``, ``artist``, ``album`` and
+        ``thumb`` (a JPEG URL); the HomeView shows them in its now playing
+        screen. With any of them given, the file's own tags are not read.
         """
         mime_type: str | None = None
-        title = (kwargs.get(ATTR_MEDIA_EXTRA) or {}).get("title")
+        extra = kwargs.get(ATTR_MEDIA_EXTRA) or {}
+        title = extra.get("title")
         local_path: str | None = None
         if media_source.is_media_source_id(media_id):
             item = await media_source.async_resolve_media(
@@ -836,7 +852,9 @@ class HomeViewMediaPlayer(
         )
         if is_audio or await is_streamable(source):
             await self._async_stop_video()
-            await self._async_start_stream(source)
+            await self._async_start_stream(
+                source, await self._async_audio_metadata(extra)
+            )
             return
         if is_url:
             # Let the HomeView's player try formats AirPlay audio cannot
@@ -849,13 +867,69 @@ class HomeViewMediaPlayer(
             translation_domain=DOMAIN, translation_key="cannot_play"
         )
 
-    async def _async_start_stream(self, media_id: str) -> None:
+    async def _async_audio_metadata(
+        self, extra: dict[str, Any]
+    ) -> MediaMetadata | None:
+        """Build now playing metadata for an audio stream from ``extra``."""
+        text = {
+            key: str(value)
+            for key in ("title", "artist", "album")
+            if (value := extra.get(key))
+        }
+        artwork = None
+        if thumb := extra.get("thumb"):
+            artwork = await self._async_fetch_artwork(str(thumb))
+        if not text and artwork is None:
+            return None
+        return MediaMetadata(**text, artwork=artwork)
+
+    async def _async_fetch_artwork(self, url: str) -> bytes | None:
+        """Download JPEG artwork; a missing picture never stops playback."""
+        url = async_process_play_media_url(self.hass, url)
+        if self._artwork_cache and self._artwork_cache[0] == url:
+            return self._artwork_cache[1]
+        data = b""
+        try:
+            async with (
+                asyncio.timeout(ARTWORK_FETCH_TIMEOUT),
+                async_get_clientsession(self.hass).get(url) as response,
+            ):
+                response.raise_for_status()
+                async for chunk in response.content.iter_chunked(65536):
+                    data += chunk
+                    if len(data) > ARTWORK_MAX_BYTES:
+                        break
+        except (TimeoutError, aiohttp.ClientError) as err:
+            _LOGGER.warning("Could not fetch artwork %s: %s", url, err)
+            return None
+        if len(data) > ARTWORK_MAX_BYTES:
+            _LOGGER.warning(
+                "Artwork %s is larger than %d bytes; not sent", url, ARTWORK_MAX_BYTES
+            )
+            return None
+        if not data.startswith(JPEG_MAGIC):
+            _LOGGER.warning("Artwork %s is not a JPEG; not sent", url)
+            return None
+        self._artwork_cache = (url, data)
+        return data
+
+    async def _async_start_stream(
+        self, media_id: str, metadata: MediaMetadata | None = None
+    ) -> None:
         """Stream audio in the background so the service call returns quickly."""
         if self._stream_task is not None and not self._stream_task.done():
             self._stream_task.cancel()
 
         assert self.atv is not None
-        stream: Awaitable[None] = self.atv.stream.stream_file(media_id)
+        # Metadata from the caller is sent as given. pyatv's
+        # override_missing_metadata would let the file's own tags win over it
+        # (a TTS file tags its artist "en-US"), and reading those tags from a
+        # file that is still being generated can fail and hang the stream.
+        stream: Awaitable[None] = (
+            self.atv.stream.stream_file(media_id)
+            if metadata is None
+            else self.atv.stream.stream_file(media_id, metadata=metadata)
+        )
         task = self.manager.entry.async_create_background_task(
             self.hass, stream, name=f"{DOMAIN} stream {self.manager.name}"
         )
