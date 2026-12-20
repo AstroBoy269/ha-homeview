@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import Awaitable, Callable, Coroutine
 from datetime import datetime
 from functools import wraps
+import io
 import logging
 from typing import Any, Concatenate
 
@@ -67,6 +68,11 @@ STREAM_START_GRACE = 3.0
 STREAM_STOP_TIMEOUT = 5.0
 # Pause before the one retry of a stream the HomeView refused (RTSP SETUP 400).
 STREAM_RETRY_DELAY = 1.0
+
+# TTS audio is downloaded whole before streaming (see _async_fetch_tts).
+TTS_PROXY_PATH = "/api/tts_proxy/"
+TTS_FETCH_TIMEOUT = 60.0
+TTS_MAX_BYTES = 20_000_000
 
 # Artwork sent with an audio stream: AirPlay audio carries it as JPEG only.
 ARTWORK_MAX_BYTES = 1_000_000
@@ -864,8 +870,11 @@ class HomeViewMediaPlayer(
         )
         if is_audio or await is_streamable(source):
             await self._async_stop_video()
+            audio: str | bytes = source
+            if is_url and url.path.startswith(TTS_PROXY_PATH):
+                audio = await self._async_fetch_tts(source) or source
             await self._async_start_stream(
-                source, await self._async_audio_metadata(extra)
+                audio, await self._async_audio_metadata(extra)
             )
             return
         if is_url:
@@ -878,6 +887,37 @@ class HomeViewMediaPlayer(
         raise HomeAssistantError(
             translation_domain=DOMAIN, translation_key="cannot_play"
         )
+
+    async def _async_fetch_tts(self, url: str) -> bytes | None:
+        """Download a TTS file whole before it is streamed.
+
+        Streaming a TTS URL straight away races its synthesis: pyatv starts
+        decoding while Home Assistant is still generating the audio, and on a
+        long message that is not cached yet the stream fails to start or hangs
+        and blocks the next one. Home Assistant finishes the response only once
+        the audio is complete, so the whole download is the ready signal.
+        Returns None (stream the URL as before) if the download fails.
+        """
+        data = b""
+        try:
+            async with (
+                asyncio.timeout(TTS_FETCH_TIMEOUT),
+                async_get_clientsession(self.hass).get(url) as response,
+            ):
+                response.raise_for_status()
+                async for chunk in response.content.iter_chunked(65536):
+                    data += chunk
+                    if len(data) > TTS_MAX_BYTES:
+                        _LOGGER.warning(
+                            "TTS audio %s is larger than %d bytes; streaming it",
+                            url,
+                            TTS_MAX_BYTES,
+                        )
+                        return None
+        except (TimeoutError, aiohttp.ClientError) as err:
+            _LOGGER.warning("Could not download TTS audio %s: %s", url, err)
+            return None
+        return data or None
 
     async def _async_audio_metadata(
         self, extra: dict[str, Any]
@@ -939,13 +979,13 @@ class HomeViewMediaPlayer(
         await asyncio.wait({task}, timeout=STREAM_STOP_TIMEOUT)
 
     async def _async_start_stream(
-        self, media_id: str, metadata: MediaMetadata | None = None
+        self, media: str | bytes, metadata: MediaMetadata | None = None
     ) -> None:
         """Stream audio in the background so the service call returns quickly."""
         await self._async_cancel_stream()
 
         for attempt in range(2):
-            task = self._create_stream_task(media_id, metadata)
+            task = self._create_stream_task(media, metadata)
             done, _ = await asyncio.wait({task}, timeout=STREAM_START_GRACE)
             if not done:
                 task.add_done_callback(self._log_stream_result)
@@ -969,18 +1009,25 @@ class HomeViewMediaPlayer(
             ) from err
 
     def _create_stream_task(
-        self, media_id: str, metadata: MediaMetadata | None
+        self, media: str | bytes, metadata: MediaMetadata | None
     ) -> asyncio.Task[None]:
-        """Start pyatv's stream_file as a background task."""
+        """Start pyatv's stream_file as a background task.
+
+        Downloaded audio gets a fresh reader each time, so a retry starts
+        from the beginning.
+        """
         assert self.atv is not None
+        source: str | io.BytesIO = (
+            io.BytesIO(media) if isinstance(media, bytes) else media
+        )
         # Metadata from the caller is sent as given. pyatv's
         # override_missing_metadata would let the file's own tags win over it
         # (a TTS file tags its artist "en-US"), and reading those tags from a
         # file that is still being generated can fail and hang the stream.
         stream: Awaitable[None] = (
-            self.atv.stream.stream_file(media_id)
+            self.atv.stream.stream_file(source)
             if metadata is None
-            else self.atv.stream.stream_file(media_id, metadata=metadata)
+            else self.atv.stream.stream_file(source, metadata=metadata)
         )
         task = self.manager.entry.async_create_background_task(
             self.hass, stream, name=f"{DOMAIN} stream {self.manager.name}"

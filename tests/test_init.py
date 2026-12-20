@@ -410,6 +410,70 @@ async def test_play_media_waits_for_previous_stream(
     assert events[-1] == "released 2"
 
 
+TTS_URL = "http://example.invalid/api/tts_proxy/abc123.mp3"
+MP3 = b"ID3" + b"\x00" * 64
+
+
+async def _play_url(hass: HomeAssistant, url: str) -> None:
+    await hass.services.async_call(
+        "media_player",
+        "play_media",
+        {
+            "entity_id": ENTITY_ID,
+            "media_content_id": url,
+            "media_content_type": "music",
+        },
+        blocking=True,
+    )
+
+
+async def test_play_media_tts_downloaded_first(
+    hass: HomeAssistant, mock_scan, mock_atv, aioclient_mock
+) -> None:
+    """TTS audio is fetched whole and streamed from memory; a retry rewinds."""
+    mock_atv.power.power_state = PowerState.On
+    reads: list[bytes] = []
+
+    async def stream_file(source, **kwargs) -> None:
+        reads.append(source.read())
+        if len(reads) == 1:
+            raise exceptions.HttpError(SETUP_400, 400)
+
+    mock_atv.stream.stream_file = stream_file
+    aioclient_mock.get(TTS_URL, content=MP3)
+    await _setup(hass)
+    with patch(f"{MP}.STREAM_RETRY_DELAY", 0):
+        await _play_url(hass, TTS_URL)
+    assert reads == [MP3, MP3]
+    assert aioclient_mock.call_count == 1
+
+
+async def test_play_media_tts_download_fails_streams_url(
+    hass: HomeAssistant, mock_scan, mock_atv, aioclient_mock
+) -> None:
+    """A TTS file that cannot be downloaded is streamed from its URL as before."""
+    mock_atv.power.power_state = PowerState.On
+    mock_atv.stream.stream_file = AsyncMock()
+    aioclient_mock.get(TTS_URL, status=500)
+    await _setup(hass)
+    await _play_url(hass, TTS_URL)
+    mock_atv.stream.stream_file.assert_awaited_once_with(TTS_URL)
+
+
+async def test_play_media_other_urls_not_downloaded(
+    hass: HomeAssistant, mock_scan, mock_atv, aioclient_mock
+) -> None:
+    """Only TTS is downloaded first; other audio, such as radio, streams."""
+    mock_atv.power.power_state = PowerState.On
+    mock_atv.stream.stream_file = AsyncMock()
+    await _setup(hass)
+    await _play_url(hass, "http://example.invalid/radio.mp3")
+    mock_atv.stream.stream_file.assert_awaited_once_with(
+        "http://example.invalid/radio.mp3"
+    )
+    assert aioclient_mock.call_count == 0
+
+
 async def test_play_media_video(hass: HomeAssistant, mock_scan, mock_atv) -> None:
     """Video URLs go to the HomeView's AirPlay video player."""
     mock_atv.power.power_state = PowerState.On
