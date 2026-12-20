@@ -63,6 +63,10 @@ PARALLEL_UPDATES = 0
 
 # How long play_media waits for a stream to fail before returning to the caller.
 STREAM_START_GRACE = 3.0
+# How long a new stream waits for the one it replaces to let go of the device.
+STREAM_STOP_TIMEOUT = 5.0
+# Pause before the one retry of a stream the HomeView refused (RTSP SETUP 400).
+STREAM_RETRY_DELAY = 1.0
 
 # Artwork sent with an audio stream: AirPlay audio carries it as JPEG only.
 ARTWORK_MAX_BYTES = 1_000_000
@@ -114,6 +118,15 @@ COMMAND_ERRORS = (
     exceptions.OperationTimeoutError,
     exceptions.ProtocolError,
 )
+
+
+def _is_setup_refused(err: BaseException) -> bool:
+    """Return True if the HomeView refused a stream's RTSP SETUP with 400."""
+    return (
+        isinstance(err, exceptions.HttpError)
+        and err.status_code == 400
+        and "SETUP" in str(err)
+    )
 
 
 async def async_setup_entry(
@@ -723,8 +736,7 @@ class HomeViewMediaPlayer(
         if self._video_active:
             await self._async_stop_video()
             return
-        if self._stream_task is not None and not self._stream_task.done():
-            self._stream_task.cancel()
+        await self._async_cancel_stream()
         await self.atv.remote_control.stop()
 
     @_command
@@ -913,13 +925,53 @@ class HomeViewMediaPlayer(
         self._artwork_cache = (url, data)
         return data
 
+    async def _async_cancel_stream(self) -> None:
+        """Stop a running audio stream and wait until pyatv has let go of it.
+
+        pyatv streams one file at a time and only frees the device once its
+        stream_file call has unwound. Starting a new stream before then fails
+        with "already streaming to device".
+        """
+        task = self._stream_task
+        if task is None or task.done():
+            return
+        task.cancel()
+        await asyncio.wait({task}, timeout=STREAM_STOP_TIMEOUT)
+
     async def _async_start_stream(
         self, media_id: str, metadata: MediaMetadata | None = None
     ) -> None:
         """Stream audio in the background so the service call returns quickly."""
-        if self._stream_task is not None and not self._stream_task.done():
-            self._stream_task.cancel()
+        await self._async_cancel_stream()
 
+        for attempt in range(2):
+            task = self._create_stream_task(media_id, metadata)
+            done, _ = await asyncio.wait({task}, timeout=STREAM_START_GRACE)
+            if not done:
+                task.add_done_callback(self._log_stream_result)
+                return
+            if task.cancelled() or (err := task.exception()) is None:
+                return
+            # pyatv closes the connection when a stream ends without sending
+            # TEARDOWN, and the HomeView sometimes still holds that session
+            # when the next one arrives: it refuses SETUP with 400. A second
+            # try a moment later is accepted.
+            if attempt == 0 and _is_setup_refused(err):
+                _LOGGER.debug(
+                    "%s refused the stream (%s); retrying", self.manager.name, err
+                )
+                await asyncio.sleep(STREAM_RETRY_DELAY)
+                continue
+            raise HomeAssistantError(
+                translation_domain=DOMAIN,
+                translation_key="command_failed",
+                translation_placeholders={"error": str(err) or type(err).__name__},
+            ) from err
+
+    def _create_stream_task(
+        self, media_id: str, metadata: MediaMetadata | None
+    ) -> asyncio.Task[None]:
+        """Start pyatv's stream_file as a background task."""
         assert self.atv is not None
         # Metadata from the caller is sent as given. pyatv's
         # override_missing_metadata would let the file's own tags win over it
@@ -934,16 +986,7 @@ class HomeViewMediaPlayer(
             self.hass, stream, name=f"{DOMAIN} stream {self.manager.name}"
         )
         self._stream_task = task
-        done, _ = await asyncio.wait({task}, timeout=STREAM_START_GRACE)
-        if done:
-            if not task.cancelled() and (err := task.exception()) is not None:
-                raise HomeAssistantError(
-                    translation_domain=DOMAIN,
-                    translation_key="command_failed",
-                    translation_placeholders={"error": str(err) or type(err).__name__},
-                ) from err
-            return
-        task.add_done_callback(self._log_stream_result)
+        return task
 
     def _log_stream_result(self, task: asyncio.Task[None]) -> None:
         """Log a stream that failed after play_media already returned."""

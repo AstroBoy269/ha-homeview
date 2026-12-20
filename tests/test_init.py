@@ -1,5 +1,6 @@
 """Setup and entity tests for Apple HomeView."""
 
+import asyncio
 from unittest.mock import AsyncMock, patch
 
 from pyatv import exceptions
@@ -11,7 +12,7 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 from custom_components.apple_homeview.const import DOMAIN
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ServiceValidationError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 
 from .conftest import DEVICE_ID, OUTPUT_ID, make_conf
 from .test_config_flow import EXPECTED_DATA
@@ -304,6 +305,109 @@ async def test_play_media_artwork_not_jpeg(
     # A thumb that fails to download and no text: plain stream, no metadata.
     await _play_with_extra(hass, {"thumb": "http://example.invalid/gone.jpg"})
     mock_atv.stream.stream_file.assert_awaited_with("http://example.invalid/chime.mp3")
+
+
+SETUP_400 = "RTSP/1.0 method SETUP failed with code 400: Bad Request"
+MP = "custom_components.apple_homeview.media_player"
+
+
+async def _play(hass: HomeAssistant) -> None:
+    await hass.services.async_call(
+        "media_player",
+        "play_media",
+        {
+            "entity_id": ENTITY_ID,
+            "media_content_id": "http://example.invalid/chime.mp3",
+            "media_content_type": "music",
+        },
+        blocking=True,
+    )
+
+
+async def test_play_media_retries_refused_setup(
+    hass: HomeAssistant, mock_scan, mock_atv
+) -> None:
+    """A stream the HomeView refuses at SETUP is tried once more."""
+    mock_atv.power.power_state = PowerState.On
+    mock_atv.stream.stream_file = AsyncMock(
+        side_effect=[exceptions.HttpError(SETUP_400, 400), None]
+    )
+    await _setup(hass)
+    with patch(f"{MP}.STREAM_RETRY_DELAY", 0):
+        await _play(hass)
+    assert mock_atv.stream.stream_file.await_count == 2
+
+
+async def test_play_media_refused_twice_fails(
+    hass: HomeAssistant, mock_scan, mock_atv
+) -> None:
+    """Refused again on the retry: the error reaches the caller."""
+    mock_atv.power.power_state = PowerState.On
+    mock_atv.stream.stream_file = AsyncMock(
+        side_effect=exceptions.HttpError(SETUP_400, 400)
+    )
+    await _setup(hass)
+    with (
+        patch(f"{MP}.STREAM_RETRY_DELAY", 0),
+        pytest.raises(HomeAssistantError, match="SETUP failed with code 400"),
+    ):
+        await _play(hass)
+    assert mock_atv.stream.stream_file.await_count == 2
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        exceptions.HttpError("RTSP/1.0 method SETUP failed with code 500: X", 500),
+        exceptions.HttpError("RTSP/1.0 method RECORD failed with code 400: X", 400),
+        exceptions.InvalidStateError("already streaming to device"),
+    ],
+)
+async def test_play_media_other_errors_not_retried(
+    hass: HomeAssistant, mock_scan, mock_atv, error
+) -> None:
+    """Only a refused SETUP is retried."""
+    mock_atv.power.power_state = PowerState.On
+    mock_atv.stream.stream_file = AsyncMock(side_effect=error)
+    await _setup(hass)
+    with patch(f"{MP}.STREAM_RETRY_DELAY", 0), pytest.raises(HomeAssistantError):
+        await _play(hass)
+    assert mock_atv.stream.stream_file.await_count == 1
+
+
+async def test_play_media_waits_for_previous_stream(
+    hass: HomeAssistant, mock_scan, mock_atv
+) -> None:
+    """A new stream starts only after the one it replaces has unwound."""
+    mock_atv.power.power_state = PowerState.On
+    events: list[str] = []
+    calls = 0
+
+    async def stream_file(*args, **kwargs) -> None:
+        nonlocal calls
+        calls += 1
+        n = calls
+        events.append(f"start {n}")
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            # pyatv tears the session down in a finally block that awaits.
+            await asyncio.sleep(0.01)
+            events.append(f"released {n}")
+            raise
+
+    mock_atv.stream.stream_file = stream_file
+    mock_atv.remote_control.stop = AsyncMock()
+    await _setup(hass)
+    with patch(f"{MP}.STREAM_START_GRACE", 0.01):
+        await _play(hass)
+        await _play(hass)
+    assert events == ["start 1", "released 1", "start 2"]
+
+    await hass.services.async_call(
+        "media_player", "media_stop", {"entity_id": ENTITY_ID}, blocking=True
+    )
+    assert events[-1] == "released 2"
 
 
 async def test_play_media_video(hass: HomeAssistant, mock_scan, mock_atv) -> None:
