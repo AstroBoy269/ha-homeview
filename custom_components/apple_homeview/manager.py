@@ -69,18 +69,33 @@ async def async_scan_device(
     identifier: str | None = None,
     timeout: int = SCAN_TIMEOUT,
 ) -> list[AppleTVConfig]:
-    """Scan for AirPlay devices using Home Assistant's shared zeroconf."""
+    """Scan for AirPlay devices using Home Assistant's shared zeroconf.
+
+    Shared zeroconf only knows what reaches Home Assistant by multicast, and a
+    HomeView on Wi-Fi can stay missing from it for minutes after a restart
+    while answering a query sent straight to it. So a known address that
+    turns up nothing is asked directly as well.
+    """
     aiozc = await zeroconf.async_get_async_instance(hass)
-    return list(
-        await scan(
+    protocols = {Protocol.AirPlay, Protocol.RAOP}
+    hosts = [address] if address else None
+    found = await scan(
+        hass.loop,
+        timeout=timeout,
+        identifier=identifier,
+        protocol=protocols,
+        hosts=hosts,
+        aiozc=aiozc,
+    )
+    if not found and hosts:
+        found = await scan(
             hass.loop,
             timeout=timeout,
             identifier=identifier,
-            protocol={Protocol.AirPlay, Protocol.RAOP},
-            hosts=[address] if address else None,
-            aiozc=aiozc,
+            protocol=protocols,
+            hosts=hosts,
         )
-    )
+    return list(found)
 
 
 async def async_connect_device(
