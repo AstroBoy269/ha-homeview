@@ -66,8 +66,10 @@ PARALLEL_UPDATES = 0
 STREAM_START_GRACE = 3.0
 # How long a new stream waits for the one it replaces to let go of the device.
 STREAM_STOP_TIMEOUT = 5.0
-# Pause before the one retry of a stream the HomeView refused (RTSP SETUP 400).
-STREAM_RETRY_DELAY = 1.0
+# Pauses before each retry of a stream the HomeView refused (RTSP SETUP 400).
+# One retry after a second is usually enough, but not always: a second refusal
+# one second after the first has been seen, and lost the announcement.
+STREAM_RETRY_DELAYS = (1.0, 2.0, 3.0)
 
 # TTS audio is downloaded whole before streaming (see _async_fetch_tts).
 TTS_PROXY_PATH = "/api/tts_proxy/"
@@ -984,7 +986,7 @@ class HomeViewMediaPlayer(
         """Stream audio in the background so the service call returns quickly."""
         await self._async_cancel_stream()
 
-        for attempt in range(2):
+        for delay in (*STREAM_RETRY_DELAYS, None):
             task = self._create_stream_task(media, metadata)
             done, _ = await asyncio.wait({task}, timeout=STREAM_START_GRACE)
             if not done:
@@ -994,13 +996,13 @@ class HomeViewMediaPlayer(
                 return
             # pyatv closes the connection when a stream ends without sending
             # TEARDOWN, and the HomeView sometimes still holds that session
-            # when the next one arrives: it refuses SETUP with 400. A second
+            # when the next one arrives: it refuses SETUP with 400. Another
             # try a moment later is accepted.
-            if attempt == 0 and _is_setup_refused(err):
+            if delay is not None and _is_setup_refused(err):
                 _LOGGER.debug(
                     "%s refused the stream (%s); retrying", self.manager.name, err
                 )
-                await asyncio.sleep(STREAM_RETRY_DELAY)
+                await asyncio.sleep(delay)
                 continue
             raise HomeAssistantError(
                 translation_domain=DOMAIN,

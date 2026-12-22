@@ -324,35 +324,36 @@ async def _play(hass: HomeAssistant) -> None:
     )
 
 
+@pytest.mark.parametrize("refusals", [1, 3])
 async def test_play_media_retries_refused_setup(
-    hass: HomeAssistant, mock_scan, mock_atv
+    hass: HomeAssistant, mock_scan, mock_atv, refusals: int
 ) -> None:
-    """A stream the HomeView refuses at SETUP is tried once more."""
+    """A stream the HomeView refuses at SETUP is tried again."""
     mock_atv.power.power_state = PowerState.On
     mock_atv.stream.stream_file = AsyncMock(
-        side_effect=[exceptions.HttpError(SETUP_400, 400), None]
+        side_effect=[exceptions.HttpError(SETUP_400, 400)] * refusals + [None]
     )
     await _setup(hass)
-    with patch(f"{MP}.STREAM_RETRY_DELAY", 0):
+    with patch(f"{MP}.STREAM_RETRY_DELAYS", (0, 0, 0)):
         await _play(hass)
-    assert mock_atv.stream.stream_file.await_count == 2
+    assert mock_atv.stream.stream_file.await_count == refusals + 1
 
 
-async def test_play_media_refused_twice_fails(
+async def test_play_media_refused_every_time_fails(
     hass: HomeAssistant, mock_scan, mock_atv
 ) -> None:
-    """Refused again on the retry: the error reaches the caller."""
+    """Refused on every retry: the error reaches the caller."""
     mock_atv.power.power_state = PowerState.On
     mock_atv.stream.stream_file = AsyncMock(
         side_effect=exceptions.HttpError(SETUP_400, 400)
     )
     await _setup(hass)
     with (
-        patch(f"{MP}.STREAM_RETRY_DELAY", 0),
+        patch(f"{MP}.STREAM_RETRY_DELAYS", (0, 0, 0)),
         pytest.raises(HomeAssistantError, match="SETUP failed with code 400"),
     ):
         await _play(hass)
-    assert mock_atv.stream.stream_file.await_count == 2
+    assert mock_atv.stream.stream_file.await_count == 4
 
 
 @pytest.mark.parametrize(
@@ -370,7 +371,10 @@ async def test_play_media_other_errors_not_retried(
     mock_atv.power.power_state = PowerState.On
     mock_atv.stream.stream_file = AsyncMock(side_effect=error)
     await _setup(hass)
-    with patch(f"{MP}.STREAM_RETRY_DELAY", 0), pytest.raises(HomeAssistantError):
+    with (
+        patch(f"{MP}.STREAM_RETRY_DELAYS", (0, 0, 0)),
+        pytest.raises(HomeAssistantError),
+    ):
         await _play(hass)
     assert mock_atv.stream.stream_file.await_count == 1
 
@@ -442,7 +446,7 @@ async def test_play_media_tts_downloaded_first(
     mock_atv.stream.stream_file = stream_file
     aioclient_mock.get(TTS_URL, content=MP3)
     await _setup(hass)
-    with patch(f"{MP}.STREAM_RETRY_DELAY", 0):
+    with patch(f"{MP}.STREAM_RETRY_DELAYS", (0, 0, 0)):
         await _play_url(hass, TTS_URL)
     assert reads == [MP3, MP3]
     assert aioclient_mock.call_count == 1
